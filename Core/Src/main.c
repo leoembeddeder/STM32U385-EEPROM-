@@ -147,7 +147,7 @@ int main(void)
 
 	write_to_FlashEEPROM_if_new_data(&flash_h);		// write if any data has changed
 	// write_to_FlashEEPROM(&flash_h); 				// Forced writing of data without checking for new values ​​(if required for some reason)*
-	HAL_Delay(200);
+	HAL_Delay(60);
 	i++;
 	printf("EEPROM.val_1 = %d\r\n",EEPROM.val_1);
 	printf("EEPROM.val_2 = %d\r\n",EEPROM.val_2);
