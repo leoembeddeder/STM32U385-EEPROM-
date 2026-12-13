@@ -15,6 +15,8 @@ stm32u385-eeprom/main.o: ..\Core\Src\main.c ..\Core\Inc\main.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_dma.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_dma_ex.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_cortex.h \
+  ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_crc.h \
+  ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_crc_ex.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_exti.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_flash.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_flash_ex.h \
@@ -25,4 +27,5 @@ stm32u385-eeprom/main.o: ..\Core\Src\main.c ..\Core\Inc\main.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_pwr_ex.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_uart.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_uart_ex.h \
-  ..\Core\Inc\usart.h ..\Core\Inc\usb.h ..\Core\Inc\gpio.h
+  ..\Core\Inc\crc.h ..\Core\Inc\usart.h ..\Core\Inc\usb.h \
+  ..\Core\Inc\gpio.h ..\FlashEPROM\FlashEPROM.h

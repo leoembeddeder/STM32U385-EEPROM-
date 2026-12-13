@@ -16,6 +16,8 @@ stm32u385-eeprom/stm32u3xx_hal_rcc_ex.o: \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_dma.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_dma_ex.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_cortex.h \
+  ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_crc.h \
+  ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_crc_ex.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_exti.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_flash.h \
   ..\Drivers\STM32U3xx_HAL_Driver\Inc\stm32u3xx_hal_flash_ex.h \

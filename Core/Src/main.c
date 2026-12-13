@@ -18,12 +18,14 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "crc.h"
 #include "usart.h"
 #include "usb.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "FlashEPROM.h"
 
 /* USER CODE END Includes */
 
@@ -91,9 +93,42 @@ int main(void)
   MX_LPUART1_UART_Init();
   MX_USART1_UART_Init();
   MX_USB_PCD_Init();
+  MX_CRC_Init();
   /* USER CODE BEGIN 2 */
 
-	printf("stm32u385 test \r\n");
+  printf("stm32u385 flash test \r\n");
+
+  // Make data union
+  union
+  {
+	  uint32_t data[3];
+	  struct
+	  {
+		  uint16_t val_1;
+		  uint16_t val_2;
+		  uint32_t val_3;
+		  float val_4;
+	  };
+  }EEPROM;
+  
+  // make FlashEEPROM structure
+  FLASH_EEPROM_h flash_h;
+  // Init FlashEEPROM
+  FlashEEPROM_init(&flash_h, 3, 5, (uint32_t *)EEPROM.data, sizeof(EEPROM.data), CRC_CONTROL_ACTIVE);
+  // Read data from flash
+  uint32_t status = read_data_from_FlashEEPROM(&flash_h);
+  if(status == 0)
+  {
+    printf("EEPROM.val_1 = %d\r\n",EEPROM.val_1);
+    printf("EEPROM.val_2 = %d\r\n",EEPROM.val_2);
+    printf("EEPROM.val_3 = %d\r\n",EEPROM.val_3);
+    printf("EEPROM.val_4 = %f\r\n",EEPROM.val_4);
+  }
+
+
+  uint32_t i = 0;
+
+  
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -101,7 +136,23 @@ int main(void)
   while (1)
   {
 		
-		
+	if (i % 10 == 0)
+	{
+		// Change data every 10 cycle (about 2 sec)
+		EEPROM.val_1 += 1;
+		EEPROM.val_2 += 2;
+		EEPROM.val_3 += 3;
+		EEPROM.val_4 += 0.55;
+    }
+
+	write_to_FlashEEPROM_if_new_data(&flash_h);		// write if any data has changed
+	// write_to_FlashEEPROM(&flash_h); 				// Forced writing of data without checking for new values ​​(if required for some reason)*
+	HAL_Delay(200);
+	i++;
+	printf("EEPROM.val_1 = %d\r\n",EEPROM.val_1);
+	printf("EEPROM.val_2 = %d\r\n",EEPROM.val_2);
+	printf("EEPROM.val_3 = %d\r\n",EEPROM.val_3);
+	printf("EEPROM.val_4 = %f\r\n",EEPROM.val_4);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
