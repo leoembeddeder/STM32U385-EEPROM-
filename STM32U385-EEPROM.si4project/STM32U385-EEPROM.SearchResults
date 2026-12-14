@@ -1,5 +1,0 @@
----- write_to_FlashEEPROM_if_new_data Matches (4 in 2 files) ----
-FlashEPROM.c (FlashEPROM) line 24 : 	* 	4) To write data, it is recommended to use the write_to_FlashEEPROM_if_new_data() function.
-FlashEPROM.c (FlashEPROM) line 27 : 	* 		write_to_FlashEEPROM_if_new_data(&flash_h);
-FlashEPROM.c (FlashEPROM) line 312 : void write_to_FlashEEPROM_if_new_data(FLASH_EEPROM_h* h)
-FlashEPROM.h (FlashEPROM) line 38 : void write_to_FlashEEPROM_if_new_data(FLASH_EEPROM_h* h);
