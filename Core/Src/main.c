@@ -26,6 +26,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "FlashEPROM.h"
+#include <string.h>
 
 /* USER CODE END Includes */
 
@@ -110,19 +111,25 @@ int main(void)
 		  float val_4;
 	  };
   }EEPROM;
-  
+  memset(&EEPROM, 0, sizeof(EEPROM));
+
   // make FlashEEPROM structure
   FLASH_EEPROM_h flash_h;
-  // Init FlashEEPROM
-  FlashEEPROM_init(&flash_h, 3, 5, (uint32_t *)EEPROM.data, sizeof(EEPROM.data), CRC_CONTROL_ACTIVE);
+  // Init FlashEEPROM at Bank 1 top pages 123..127 (0x0807B000..0x0807FFFF, away from firmware in sectors 0..5)
+  FlashEEPROM_init(&flash_h, 123, 5, (uint32_t *)EEPROM.data, sizeof(EEPROM.data), CRC_CONTROL_ACTIVE);
   // Read data from flash
   uint32_t status = read_data_from_FlashEEPROM(&flash_h);
-  if(status == 0)
+  if(status == 0 || status == 1)
   {
     printf("EEPROM.val_1 = %d\r\n",EEPROM.val_1);
     printf("EEPROM.val_2 = %d\r\n",EEPROM.val_2);
-    printf("EEPROM.val_3 = %d\r\n",EEPROM.val_3);
+    printf("EEPROM.val_3 = %lu\r\n",(unsigned long)EEPROM.val_3);
     printf("EEPROM.val_4 = %f\r\n",EEPROM.val_4);
+  }
+  else
+  {
+    memset(&EEPROM, 0, sizeof(EEPROM));
+    printf("EEPROM flash blank, initialized defaults\r\n");
   }
 
 

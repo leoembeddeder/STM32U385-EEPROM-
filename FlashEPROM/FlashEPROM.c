@@ -1,414 +1,673 @@
 /*
+ * Portable Multi-Sector Flash-Emulated EEPROM with Wear Leveling
  *
- 	ENG
- 	* To use the library, you need:
-	* 	1) Create a FLASH_EEPROM_h structure. This structure stores the virtual EEPROM settings.
-	* 	Multiple structures can be created to emulate multiple EEPROM memory areas.
-	* 	Example:
-	* 		FLASH_EEPROM_h flash_h;
-	*
-	* 	(i) When creating multiple virtual EEPROM memory areas, ensure that they do not overlap in the flash memory.
-	*
-	* 	2) Create an int32_t or uint32_t array with the data to be stored in the flash memory.
-	* 	Each array element can be considered an EEPROM memory register.
-	* 	Example:
-	* 		int32_t flash_data[5] = {0,};
-	*
-	* 	3) Call FlashEEPROM_init() and pass the virtual EEPROM memory settings:
-	*	Example:
-	* 		FlashEEPROM_init(&flash_h, FLASH_SECTOR_6, 2, (uint32_t *)flash_data, sizeof(flash_data), CRC_CONTROL_ACTIVE);
-	*
-	* 	(i) When defining the starting sector (e.g., FLASH_SECTOR_6) and the number of sectors (e.g., 2), it is important to ensure that the specified memory area
-	* 	does not conflict with program memory and does not extend beyond the microcontroller's memory limits.
-	*
-	* 	4) To write data, it is recommended to use the write_to_FlashEEPROM_if_new_data() function.
-	* 	This function saves data only if the data in the flash_data array differs from the last saved data. * This saves memory resources and improves programming ease.
-	* 	Example:
-	* 		write_to_FlashEEPROM_if_new_data(&flash_h);
-	*
-	* 	5) To write data to memory, you can also use the write_to_FlashEEPROM() function.
-	* 	This function will forcefully write all data from the flash_data array to the EEPROM, without checking it against what has already been written.
-	* 	Example:
-	* 		write_to_FlashEEPROM(&flash_h)
-	*
-	* 	6) To read data from memory, use the read_data_from_FlashEEPROM() function.
-	* 	This function will read data from memory and save it to the corresponding cells (registers) of the flash_data array.
-	* 	Example:
-	* 		read_data_from_FlashEEPROM(&flash_h);
-	*
-	* 	(i) The function returns
-	* 	0 on successful reading,
-	* 	1 if the data is corrupted but recovered successfully (reading previously written data) (only if checksum calculation is enabled)
-	* 	2 if the given, confirmed data is not found (only if checksum calculation is enabled)
-	*
-	* 	7) Enjoy life =)
-	*
-	* (i) If the FLASH_EEPROM_h structure settings are changed (number of registers, starting sector, number of sectors, etc.)
-	* all previously written data is considered incorrect. It should be updated upon first power-on.
-	*
-	* (i) By default, the flash memory in the stm32 microcontroller is filled with 0xFFFFFFFF. When reading the memory for the first time
-	* (when no values ​​have yet been written), 0xFFFFFFFF will be read. This can be critical for some programs.
-	*
-	* (i) This library implements "safe" data overwriting: when the memory is full, the first page is cleared first,
-	* data is saved to it, and then all subsequent pages are cleared. This prevents data loss in the event, for example,
-	* of a power outage during a memory erase.
-	* The "safe" overwriting mechanism only works if more than one flash memory sector is allocated for EEPROM emulation.
-	*
-	* (i) The FlashSectors.h file contains descriptions of the flash memory sectors of several microcontrollers. This description is necessary for
-	* the correct operation of library functions. If you need to use a microcontroller that is not listed in FlashSectors.h,
-	* describe its flash memory structure similarly to existing ones.
-	*
-	*/
+ * Supports 8-bit (1B), 16-bit (2B), 32-bit (4B), and 64-bit (8B) flash write widths
+ * across any MCU platform via the 4 portable hardware abstraction functions:
+ *   - syn_port_flash_erase()
+ *   - syn_port_flash_read()
+ *   - syn_port_flash_write()
+ *   - syn_port_flash_sector_size()
+ */
 
 #include "FlashEPROM.h"
 #include "FlashSectors.h"
+
 #include <string.h>
 
+#define FLASH_EEPROM_TRAILER_MAGIC 0xA55A5AA5UL
+#define FLASH_EEPROM_TRAILER_SIZE  16U
+#define FLASH_EEPROM_CHUNK_SIZE    64U
 
-#define STM32U3_FLASH_BASE      0x08000000U
-#define STM32U3_PAGE_SIZE       4096U       /* 4 KB per page on STM32U385 */
+typedef struct {
+    uint32_t seq;     /* Monotonic write sequence number (>= 1) */
+    uint32_t crc32;   /* IEEE CRC-32 over user data_regs_size bytes */
+    uint32_t inv_crc; /* ~crc32 (for dual-word trailer integrity) */
+    uint32_t magic;   /* 0xA55A5AA5 (written last; never 0xFFFFFFFF) */
+} FlashEepromTrailer;
 
-/* ── Sector / Page Size ─────────────────────────────────────────────────── */
+/* ============================================================================
+ * Platform Flash Port Implementation (STM32U385 64-bit Doubleword / 4 KB Page)
+ * Define FLASH_EEPROM_EXTERNAL_PORT or FLASH_EEPROM_HOST_TEST to supply your own
+ * syn_port_flash_* implementation for NXP, Infineon, STM32F4/F1/H7, or host tests.
+ * ============================================================================ */
+#if !defined(FLASH_EEPROM_HOST_TEST) && !defined(FLASH_EEPROM_EXTERNAL_PORT)
+
+#define STM32U3_FLASH_BASE      0x08000000UL
+#define STM32U3_BANK1_SIZE      0x00080000UL /* 512 KB (128 x 4 KB pages) */
+#define STM32U3_BANK2_SIZE      0x00080000UL /* 512 KB (128 x 4 KB pages) */
+#define STM32U3_PAGE_SIZE       4096UL       /* 4 KB per page on STM32U385 */
 
 uint32_t syn_port_flash_sector_size(uint32_t addr)
 {
     (void)addr;
-    return STM32U3_PAGE_SIZE; /* 4096 bytes */
+    return STM32U3_PAGE_SIZE;
 }
-
-/* ── Page Erase ─────────────────────────────────────────────────────────── */
 
 SYN_Status syn_port_flash_erase(uint32_t addr)
 {
+    if ((addr < STM32U3_FLASH_BASE) ||
+        (addr >= (STM32U3_FLASH_BASE + STM32U3_BANK1_SIZE + STM32U3_BANK2_SIZE)) ||
+        ((addr % STM32U3_PAGE_SIZE) != 0U)) {
+        return SYN_INVALID_PARAM;
+    }
+
+    uint32_t offset = addr - STM32U3_FLASH_BASE;
+    uint32_t bank   = FLASH_BANK_1;
+    uint32_t page   = offset / STM32U3_PAGE_SIZE;
+
+    if (offset >= STM32U3_BANK1_SIZE) {
+        bank = FLASH_BANK_2;
+        page = (offset - STM32U3_BANK1_SIZE) / STM32U3_PAGE_SIZE;
+    }
+
     HAL_FLASH_Unlock();
-
-    /* Clear any prior flash flags */
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
-
-    uint32_t page_index = (addr - STM32U3_FLASH_BASE) / STM32U3_PAGE_SIZE;
 
     FLASH_EraseInitTypeDef erase_init;
     memset(&erase_init, 0, sizeof(erase_init));
     erase_init.TypeErase = FLASH_TYPEERASE_PAGES;
-    erase_init.Banks     = FLASH_BANK_1;
-    erase_init.Page      = page_index;
+    erase_init.Banks     = bank;
+    erase_init.Page      = page;
     erase_init.NbPages   = 1U;
 
-    uint32_t page_error = 0U;
+    uint32_t page_error      = 0U;
     HAL_StatusTypeDef status = HAL_FLASHEx_Erase(&erase_init, &page_error);
 
     HAL_FLASH_Lock();
 
+#if defined(HAL_ICACHE_MODULE_ENABLED)
+    (void)HAL_ICACHE_Invalidate();
+#endif
+
     return (status == HAL_OK) ? SYN_OK : SYN_ERROR;
 }
 
-/* ── Doubleword (64-bit) Write with ECC ─────────────────────────────────── */
-
 SYN_Status syn_port_flash_write(uint32_t addr, const void *buf, size_t len)
 {
-    if (buf == NULL) return SYN_INVALID_PARAM;
-    if (len == 0U)   return SYN_OK;
-
-    HAL_FLASH_Unlock();
-
-    /* Clear any prior flash flags */
-    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+    if (buf == NULL) {
+        return SYN_INVALID_PARAM;
+    }
+    if (len == 0U) {
+        return SYN_OK;
+    }
 
     const uint8_t *data = (const uint8_t *)buf;
-    size_t i = 0U;
+    size_t i            = 0U;
 
-    /* Write 64-bit doublewords */
-    while (i + 8U <= len) {
+#if (FLASH_EEPROM_WRITE_WIDTH == 8U)
+    if ((addr % 8U) != 0U) {
+        return SYN_INVALID_PARAM;
+    }
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+
+    while ((i + 8U) <= len) {
         uint64_t dword_val;
         memcpy(&dword_val, &data[i], 8U);
-
-        /* Pass RAM address (uint32_t)&dword_val for STM32U3 HAL */
-        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr + i, (uint32_t)&dword_val) != HAL_OK) {
+        /* STM32U3 HAL expects a RAM pointer (uint32_t)&dword_val */
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr + (uint32_t)i,
+                              (uint32_t)(uintptr_t)&dword_val) != HAL_OK) {
             HAL_FLASH_Lock();
             return SYN_ERROR;
         }
         i += 8U;
     }
-
-    /* Write trailing bytes padded with 0xFF */
     if (i < len) {
         uint64_t dword_val = 0xFFFFFFFFFFFFFFFFULL;
         memcpy(&dword_val, &data[i], len - i);
-
-        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr + i, (uint32_t)&dword_val) != HAL_OK) {
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr + (uint32_t)i,
+                              (uint32_t)(uintptr_t)&dword_val) != HAL_OK) {
             HAL_FLASH_Lock();
             return SYN_ERROR;
         }
     }
-
     HAL_FLASH_Lock();
+#elif (FLASH_EEPROM_WRITE_WIDTH == 4U)
+    if ((addr % 4U) != 0U) {
+        return SYN_INVALID_PARAM;
+    }
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+    while ((i + 4U) <= len) {
+        uint32_t word_val;
+        memcpy(&word_val, &data[i], 4U);
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr + (uint32_t)i, word_val) != HAL_OK) {
+            HAL_FLASH_Lock();
+            return SYN_ERROR;
+        }
+        i += 4U;
+    }
+    if (i < len) {
+        uint32_t word_val = 0xFFFFFFFFUL;
+        memcpy(&word_val, &data[i], len - i);
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr + (uint32_t)i, word_val) != HAL_OK) {
+            HAL_FLASH_Lock();
+            return SYN_ERROR;
+        }
+    }
+    HAL_FLASH_Lock();
+#elif (FLASH_EEPROM_WRITE_WIDTH == 2U)
+    if ((addr % 2U) != 0U) {
+        return SYN_INVALID_PARAM;
+    }
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+    while ((i + 2U) <= len) {
+        uint16_t hw_val;
+        memcpy(&hw_val, &data[i], 2U);
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD, addr + (uint32_t)i, hw_val) != HAL_OK) {
+            HAL_FLASH_Lock();
+            return SYN_ERROR;
+        }
+        i += 2U;
+    }
+    if (i < len) {
+        uint16_t hw_val = (uint16_t)(0xFF00U | (uint16_t)data[i]);
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD, addr + (uint32_t)i, hw_val) != HAL_OK) {
+            HAL_FLASH_Lock();
+            return SYN_ERROR;
+        }
+    }
+    HAL_FLASH_Lock();
+#elif (FLASH_EEPROM_WRITE_WIDTH == 1U)
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+    while (i < len) {
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_BYTE, addr + (uint32_t)i, data[i]) != HAL_OK) {
+            HAL_FLASH_Lock();
+            return SYN_ERROR;
+        }
+        i += 1U;
+    }
+    HAL_FLASH_Lock();
+#else
+#error "Unsupported FLASH_EEPROM_WRITE_WIDTH (must be 1, 2, 4, or 8)"
+#endif
+
+#if defined(HAL_ICACHE_MODULE_ENABLED)
+    (void)HAL_ICACHE_Invalidate();
+#endif
+
     return SYN_OK;
 }
 
-/* ── Flash Read ─────────────────────────────────────────────────────────── */
-
 SYN_Status syn_port_flash_read(uint32_t addr, void *buf, size_t len)
 {
-    if (buf == NULL) return SYN_INVALID_PARAM;
+    if (buf == NULL) {
+        return SYN_INVALID_PARAM;
+    }
+    if (len == 0U) {
+        return SYN_OK;
+    }
     memcpy(buf, (const void *)(uintptr_t)addr, len);
     return SYN_OK;
 }
 
+#endif /* !FLASH_EEPROM_HOST_TEST && !FLASH_EEPROM_EXTERNAL_PORT */
 
+/* ============================================================================
+ * Sector Table Helpers
+ * ============================================================================ */
 
-
-/////// FUNCTIONS FOR SEARCHING START AND END ADDRESSES OF MEMORY ///////
 uint32_t _flash_sector_start_addr(uint32_t sector_num)
 {
-    // sector_info must be defined in FlashSectors.h
-    if (sizeof(sector_info) > 0 && sector_num < sizeof(sector_info)/sizeof(FlashSectorInfo))
-    {
+#if defined(STM32U385xx)
+    if (sector_num < FLASH_SECTOR_COUNT) {
         return sector_info[sector_num].start_addr;
     }
-    return 0;
+    return 0U;
+#else
+    (void)sector_num;
+    return 0U;
+#endif
 }
 
 uint32_t _flash_sector_end_addr(uint32_t sector_num)
 {
-    if (sizeof(sector_info) > 0 && sector_num < sizeof(sector_info)/sizeof(FlashSectorInfo))
-    {
+#if defined(STM32U385xx)
+    if (sector_num < FLASH_SECTOR_COUNT) {
         return sector_info[sector_num].end_addr;
     }
-    return 0;
+    return 0U;
+#else
+    (void)sector_num;
+    return 0U;
+#endif
 }
 
-uint32_t _calc_CRC(uint32_t res_addr, uint32_t data_size_byte)
+/* ============================================================================
+ * Portable CRC-32 & Record Verification Helpers (MCU-Independent)
+ * ============================================================================ */
+
+static uint32_t eeprom_align_up(uint32_t val, uint32_t align)
 {
-	uint32_t result_crc = 0;
-
-	uint32_t start_data_adr = res_addr - data_size_byte - _DATAWIDTH; // moving to the start of the latest data
-
-	for(uint16_t i = 0; i < data_size_byte/_DATAWIDTH; i++)
-	{
-		result_crc += *(uint32_t*)start_data_adr; // we read
-		start_data_adr = start_data_adr + _DATAWIDTH;
-	}
-	result_crc = (result_crc - 1) & 0xFFFFFFFE; // The last bit should always be 0, for correctly finding the end of the data cell
-	return result_crc;
+    return ((val + align - 1U) / align) * align;
 }
 
-
-//////////////////////// MEMORY CLEANING /////////////////////////////
-void _erase_flash(uint32_t START_SECTOR, uint32_t SECTORS_AMOUNT)
+static bool eeprom_is_valid_width(uint32_t w)
 {
-	static FLASH_EraseInitTypeDef EraseInitStruct;     // structure for cleaning flash
-
-	EraseInitStruct.TypeErase = FLASH_TYPEERASE_PAGES; // page-by-page erase, FLASH_TYPEERASE_MASSERASE - erase the entire flash
-	EraseInitStruct.Banks     = FLASH_BANK_1; // FLASH_BANK_2 - bank #2, FLASH_BANK_BOTH - both banks
-	EraseInitStruct.Page      = START_SECTOR;
-	EraseInitStruct.NbPages   = SECTORS_AMOUNT;
-	uint32_t page_error = 0; // the variable that will store the page address if the erase fails
-
-	HAL_FLASH_Unlock(); // unlock the flash drive
-
-	HAL_FLASHEx_Erase(&EraseInitStruct, &page_error);
-
-	HAL_FLASH_Lock();
+    return (w == 1U) || (w == 2U) || (w == 4U) || (w == 8U);
 }
 
-//////////////////////// INITIALIZING SECTOR ADDRESSES /////////////////////////////
-/*
- *  h - a pointer to a structure of type FLASH_EEPROM_h, stores virtual EEPROM settings
- *  start_flash_sector - The microcontroller Flash memory sector where the virtual EEPROM writing will start. The definition is taken from the file stm32f4xx_hal_flash_ex.h
- *  sectors_amount - the number of Flash memory sectors of the microcontroller, including start_flash_sector, that will be occupied by the virtual EEPROM
- *  flash_data - a pointer to an array of type uint32_t, is a representation of virtual EEPROM registers
- *  data_size_byte - size of the flash_data array (in bytes)
- *  CRC_control - CRC check flag. Possible values: CRC_CONTROL_ACTIVE; CRC_CONTROL_DEACTIVE
- *
- * Return values:
- * 0 - Data successfully read
- * 1 - Data is corrupted. Older data has been read. (only when checksum calculation is enabled)
- * 2 - Error. Data not found. (only when checksum calculation is enabled)
- *
- */
-void FlashEEPROM_init(FLASH_EEPROM_h* h,uint32_t start_flash_sector ,uint32_t sectors_amount ,uint32_t *flash_data ,uint32_t data_size_byte, uint32_t CRC_control)
+static uint32_t eeprom_crc32_flash(uint32_t addr, uint32_t len)
 {
-	h->START_SECTOR = start_flash_sector;
-	h->SECTORS_AMOUNT = sectors_amount;
-	h->data = flash_data;
-	h->data_regs_size = data_size_byte;
-	h->CRC_control_flag = CRC_control;
-	// We determine the start and end addresses of the memory area allocated for EEPROM
-	h->_start_addr = _flash_sector_start_addr(h->START_SECTOR);
-	h->_end_addr = _flash_sector_end_addr(h->START_SECTOR + h->SECTORS_AMOUNT - 1);
+    uint32_t crc = 0xFFFFFFFFUL;
+    uint8_t buf[FLASH_EEPROM_CHUNK_SIZE];
+    uint32_t rem = len;
+    uint32_t cur = addr;
 
-	h->_res_addr = 0;
-
-	// in case more than 1 sector is allocated, we set the start address of the 2nd sector (for organizing 'safe' data storage)
-	if (h->SECTORS_AMOUNT > 1)
-		{
-		h->_start_addr_2nd_page = _flash_sector_start_addr(h->START_SECTOR+1);
-		}
-	else
-		{
-		h->_start_addr_2nd_page = 0;
-		}
+    while (rem > 0U) {
+        uint32_t chunk = (rem > sizeof(buf)) ? (uint32_t)sizeof(buf) : rem;
+        if (syn_port_flash_read(cur, buf, chunk) != SYN_OK) {
+            return 0U;
+        }
+        for (uint32_t i = 0U; i < chunk; i++) {
+            crc ^= (uint32_t)buf[i];
+            for (uint8_t bit = 0U; bit < 8U; bit++) {
+                crc = ((crc & 1U) != 0U) ? ((crc >> 1U) ^ 0xEDB88320UL) : (crc >> 1U);
+            }
+        }
+        cur += chunk;
+        rem -= chunk;
+    }
+    return ~crc;
 }
 
-//////////////////////// SEARCH FREE CELLS/////////////////////////////
-uint32_t _flash_search_adress(FLASH_EEPROM_h* h)
+static uint32_t eeprom_crc32_mem(const uint8_t *data, uint32_t len)
 {
-	uint32_t current_address = h->_end_addr-3;
-	while(0xFFFFFFFF == *(uint32_t*)current_address)
-	{
-		current_address -= 4;
-		if (current_address < h->_start_addr)
-			{
-			return h->_start_addr ;
-			}
-	}
-
-	return current_address  + _DATAWIDTH ;
+    uint32_t crc = 0xFFFFFFFFUL;
+    for (uint32_t i = 0U; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (uint8_t bit = 0U; bit < 8U; bit++) {
+            crc = ((crc & 1U) != 0U) ? ((crc >> 1U) ^ 0xEDB88320UL) : (crc >> 1U);
+        }
+    }
+    return ~crc;
 }
 
-//////////////////////// WRITING DATA /////////////////////////////
-void write_to_FlashEEPROM(FLASH_EEPROM_h* h)
+static bool eeprom_range_is_blank(uint32_t addr, uint32_t len)
 {
+    uint8_t buf[FLASH_EEPROM_CHUNK_SIZE];
+    uint32_t rem = len;
+    uint32_t cur = addr;
 
-	// looking for the address of the latest data (if it's the first time calling the function and the address hasn't been searched yet)
-	if (!h->_res_addr)
-		{
-		h->_res_addr = _flash_search_adress(h); // looking for free slots starting from the last known address
-		}
-
-
-	uint32_t *first_page_0data_addr = (uint32_t *)(h->_start_addr + h->data_regs_size); // looking for the address of the terminating word of the first data record on the first page
-	uint32_t first_page_0data = *first_page_0data_addr;
-
-	uint8_t errase_2nd_page_flag = 0;// flag for the need to erase the 2nd and subsequent data cells
-	if(h->_start_addr_2nd_page)// if more than one Flash sector is allocated for the EEPROM
-	{
-		// if the data is being confidently written to the 2nd page and there is data on the 1st page
-		if(h->_res_addr > h->_start_addr_2nd_page + (h->data_regs_size + _DATAWIDTH) * 2 && first_page_0data != 0xFFFFFFFF)
-		{// erasing the first page
-			_erase_flash(h->START_SECTOR, 1);
-		}
-		// If the address for writing new data goes beyond the allocated memory, we erase the memory and reset the pointer to its start.
-		if (h->_res_addr + (uint32_t)((h->data_regs_size + _DATAWIDTH ) * 2) >= h->_end_addr)
-		{
-			errase_2nd_page_flag = 1;
-			h->_res_addr = h->_start_addr;
-		}
-	}
-	else// if 1 Flash sector is allocated for EEPROM
-	{
-		// If the address for writing new data goes beyond the allocated memory, we erase the memory and reset the pointer to its start.
-		if (h->_res_addr + (uint32_t)(h->data_regs_size + _DATAWIDTH ) >= h->_end_addr)
-		{
-			_erase_flash(h->START_SECTOR, h->SECTORS_AMOUNT);
-			h->_res_addr = h->_start_addr;
-		}
-
-	}
-
-	// starting the recording
-		HAL_FLASH_Unlock(); // unlock the flash drive
-
-		for(uint16_t i = 0; i < h->data_regs_size/_DATAWIDTH; i++)
-		{
-			FLASH_WaitForLastOperation(10);
-		
-			HAL_FLASH_Program(_WIDTHWRITE, (uint32_t)h->_res_addr, (uint64_t)h->data[i]);
-			h->_res_addr += _DATAWIDTH;
-		}
-
-		FLASH_WaitForLastOperation(10);
-
-		//We determine the terminating word so that the _flash_search_address function works correctly
-		uint32_t termination_word = 0;
-		// if a CRC calculation is needed
-		if(h->CRC_control_flag)
-		{
-			termination_word = _calc_CRC(h->_res_addr+ _DATAWIDTH, h->data_regs_size);
-		}
-
-		// we add a terminating word at the end
-		HAL_FLASH_Program(_WIDTHWRITE, (uint32_t)h->_res_addr, termination_word);
-		FLASH_WaitForLastOperation(10);
-
-		h->_res_addr += _DATAWIDTH;
-
-		HAL_FLASH_Lock(); // block Flash
-
-		// checking if we need to clear the last pages after recording
-		if (errase_2nd_page_flag)
-		{	// clearing all pages starting from the 2nd one and onward
-			_erase_flash(h->START_SECTOR+1, h->SECTORS_AMOUNT-1);
-		}
-
+    while (rem > 0U) {
+        uint32_t chunk = (rem > sizeof(buf)) ? (uint32_t)sizeof(buf) : rem;
+        if (syn_port_flash_read(cur, buf, chunk) != SYN_OK) {
+            return false;
+        }
+        for (uint32_t i = 0U; i < chunk; i++) {
+            if (buf[i] != 0xFFU) {
+                return false;
+            }
+        }
+        cur += chunk;
+        rem -= chunk;
+    }
+    return true;
 }
 
-//////////////////////// READING DATA /////////////////////////////
-uint32_t read_data_from_FlashEEPROM(FLASH_EEPROM_h* h)
+static bool eeprom_slot_is_valid(const FLASH_EEPROM_h *h, uint32_t slot_addr, uint32_t *seq_out)
 {
-	// looking for the address of the latest data (if it's the first time calling the function and the address hasn't been searched yet)
-	if (!h->_res_addr)
-		{
-		h->_res_addr = _flash_search_adress(h); // looking for free slots starting from the last known address
-		}
-	uint32_t temp_res_addr = h->_res_addr;
+    FlashEepromTrailer tr;
+    uint32_t trailer_addr = slot_addr + h->_payload_aligned_size;
 
-
-	// if a CRC calculation is needed
-	if(h->CRC_control_flag)
-	{
-		uint32_t termination_word = 0;//Determining the terminating word
-
-		termination_word = _calc_CRC(h->_res_addr, h->data_regs_size);
-
-		// checking if the calculated CRC matches the data stored in memory.
-		while (termination_word != *(uint32_t*)(h->_res_addr - _DATAWIDTH) )
-		{
-			// so far the terminating word doesn't match the calculated CRC
-			// We're trying to recover the data, searching for valid data.
-			h->_res_addr-=4;
-			termination_word = _calc_CRC(h->_res_addr, h->data_regs_size);
-
-			// if the pointer has reached the end of the possible memory area and didn’t find the data
-			if(h->_res_addr < h->_start_addr + h->data_regs_size + _DATAWIDTH)
-			{
-				for(uint16_t i = 0; i < h->data_regs_size/_DATAWIDTH; i++)
-				{
-					h->data[i] = 0xFFFFFFFF; // we're emulating empty Flash memory in the output array
-				}
-				h->_res_addr = temp_res_addr; // return the originally found address.
-				return 2; // Error! Data not found.
-			}
-		}
-
-	}
-
-	uint32_t start_data_adr = h->_res_addr - h->data_regs_size - _DATAWIDTH; // let's move to the beginning of the latest data
-
-	// reading data from flash into a register array
-	for(uint16_t i = 0; i < h->data_regs_size/_DATAWIDTH; i++)
-	{
-		h->data[i] = *(uint32_t*)start_data_adr; // we read
-		start_data_adr = start_data_adr + _DATAWIDTH;
-	}
-
-	if(h->CRC_control_flag && h->_res_addr != temp_res_addr)
-	{
-		h->_res_addr = temp_res_addr; // For cases when the final address might have changed, we return the originally found address.
-		return 1; // Data is corrupted! found Older data.
-	}
-
-	return 0; // everything ok!
+    if (syn_port_flash_read(trailer_addr, &tr, sizeof(tr)) != SYN_OK) {
+        return false;
+    }
+    if ((tr.magic != FLASH_EEPROM_TRAILER_MAGIC) || (tr.seq == 0U) ||
+        (tr.seq == 0xFFFFFFFFUL) || (tr.inv_crc != (~tr.crc32))) {
+        return false;
+    }
+    if (h->CRC_control_flag != CRC_CONTROL_DEACTIVE) {
+        uint32_t calc_crc = eeprom_crc32_flash(slot_addr, h->data_regs_size);
+        if (calc_crc != tr.crc32) {
+            return false;
+        }
+    }
+    if (seq_out != NULL) {
+        *seq_out = tr.seq;
+    }
+    return true;
 }
 
-void write_to_FlashEEPROM_if_new_data(FLASH_EEPROM_h* h)
+static uint32_t eeprom_sector_base(const FLASH_EEPROM_h *h, uint32_t sec_idx)
 {
-	// comparing the data array and the data in flash
-	if(memcmp(h->data, (uint32_t*)(h->_res_addr - h->data_regs_size - _DATAWIDTH), h->data_regs_size))
-	{
-		// The data is different! Writing new data to the flash!
-		 write_to_FlashEEPROM(h);
-	}
+    return h->_start_addr + (sec_idx * h->_sector_size);
 }
 
+static uint32_t eeprom_slots_per_sector(const FLASH_EEPROM_h *h)
+{
+    if ((h->_record_size == 0U) || (h->_sector_size < h->_record_size)) {
+        return 0U;
+    }
+    return h->_sector_size / h->_record_size;
+}
 
+static void eeprom_scan_flash(FLASH_EEPROM_h *h, bool *saw_corrupt_tail_out)
+{
+    uint32_t slots_per_sec = eeprom_slots_per_sector(h);
+    uint32_t best_seq      = 0U;
+    uint32_t best_addr     = 0U;
+    uint32_t best_sec      = 0U;
+    bool found_valid       = false;
+    bool saw_corrupt       = false;
+
+    /* Per-sector summary: track highest sequence record & last non-blank slot */
+    for (uint32_t sec = 0U; sec < h->SECTORS_AMOUNT; sec++) {
+        uint32_t sec_base    = eeprom_sector_base(h, sec);
+        int32_t last_occ_idx = -1;
+
+        for (int32_t k = (int32_t)slots_per_sec - 1; k >= 0; k--) {
+            uint32_t slot_addr = sec_base + ((uint32_t)k * h->_record_size);
+            if (!eeprom_range_is_blank(slot_addr, h->_record_size)) {
+                last_occ_idx = k;
+                break;
+            }
+        }
+
+        if (last_occ_idx < 0) {
+            continue;
+        }
+
+        int32_t sec_valid_idx = -1;
+        uint32_t sec_valid_seq = 0U;
+        for (int32_t k = last_occ_idx; k >= 0; k--) {
+            uint32_t slot_addr = sec_base + ((uint32_t)k * h->_record_size);
+            uint32_t seq       = 0U;
+            if (eeprom_slot_is_valid(h, slot_addr, &seq)) {
+                sec_valid_idx = k;
+                sec_valid_seq = seq;
+                break;
+            }
+        }
+
+        if ((sec_valid_idx >= 0) && (!found_valid || (sec_valid_seq > best_seq))) {
+            found_valid = true;
+            best_seq    = sec_valid_seq;
+            best_addr   = sec_base + ((uint32_t)sec_valid_idx * h->_record_size);
+            best_sec    = sec;
+            saw_corrupt = (last_occ_idx > sec_valid_idx);
+        } else if ((sec_valid_idx < 0) && !found_valid) {
+            saw_corrupt = true;
+        }
+    }
+
+    h->_has_valid_record = found_valid;
+    h->_last_seq         = best_seq;
+    h->_last_valid_addr  = best_addr;
+    h->_scanned          = true;
+
+    if (saw_corrupt_tail_out != NULL) {
+        *saw_corrupt_tail_out = saw_corrupt;
+    }
+
+    if (!found_valid) {
+        h->_res_addr = h->_start_addr;
+        return;
+    }
+
+    /* Advance write pointer strictly past the last non-blank slot in best_sec */
+    uint32_t best_sec_base = eeprom_sector_base(h, best_sec);
+    int32_t last_occ       = -1;
+    for (int32_t k = (int32_t)slots_per_sec - 1; k >= 0; k--) {
+        uint32_t slot_addr = best_sec_base + ((uint32_t)k * h->_record_size);
+        if (!eeprom_range_is_blank(slot_addr, h->_record_size)) {
+            last_occ = k;
+            break;
+        }
+    }
+
+    uint32_t next_slot_idx = (uint32_t)(last_occ + 1);
+    if (next_slot_idx < slots_per_sec) {
+        h->_res_addr = best_sec_base + (next_slot_idx * h->_record_size);
+    } else {
+        uint32_t next_sec = (best_sec + 1U) % h->SECTORS_AMOUNT;
+        h->_res_addr      = eeprom_sector_base(h, next_sec);
+    }
+}
+
+/* ============================================================================
+ * Public Wear-Leveling API
+ * ============================================================================ */
+
+SYN_Status FlashEEPROM_init_ex(FLASH_EEPROM_h *h, uint32_t start_addr, uint32_t sectors_amount,
+                               void *flash_data, uint32_t data_size_byte,
+                               uint32_t write_width, uint8_t crc_control_flag)
+{
+    if ((h == NULL) || (flash_data == NULL) || (sectors_amount == 0U) ||
+        (data_size_byte == 0U) || !eeprom_is_valid_width(write_width)) {
+        return SYN_INVALID_PARAM;
+    }
+
+    uint32_t sec_sz = syn_port_flash_sector_size(start_addr);
+    if ((sec_sz == 0U) || ((start_addr % sec_sz) != 0U)) {
+        return SYN_INVALID_PARAM;
+    }
+
+    uint32_t aligned_payload = eeprom_align_up(data_size_byte, write_width);
+    uint32_t rec_size        = aligned_payload + FLASH_EEPROM_TRAILER_SIZE;
+    if (rec_size > sec_sz) {
+        return SYN_INVALID_PARAM;
+    }
+
+    memset(h, 0, sizeof(*h));
+    h->START_SECTOR          = 0U;
+    h->SECTORS_AMOUNT        = sectors_amount;
+    h->data                  = (uint32_t *)flash_data;
+    h->data_regs_size        = data_size_byte;
+    h->CRC_control_flag      = (crc_control_flag != 0U) ? CRC_CONTROL_ACTIVE : CRC_CONTROL_DEACTIVE;
+    h->_start_addr           = start_addr;
+    h->_start_addr_2nd_page  = (sectors_amount > 1U) ? (start_addr + sec_sz) : 0U;
+    h->_end_addr             = start_addr + (sectors_amount * sec_sz) - 1U;
+    h->_res_addr             = 0U;
+    h->_write_width          = write_width;
+    h->_payload_aligned_size = aligned_payload;
+    h->_record_size          = rec_size;
+    h->_sector_size          = sec_sz;
+    h->_last_seq             = 0U;
+    h->_last_valid_addr      = 0U;
+    h->_has_valid_record     = false;
+    h->_scanned              = false;
+    return SYN_OK;
+}
+
+void FlashEEPROM_init(FLASH_EEPROM_h *h, uint32_t start_flash_sector, uint32_t sectors_amount,
+                      uint32_t *flash_data, uint32_t data_size_byte, uint32_t CRC_control_flag)
+{
+    uint32_t start_addr = _flash_sector_start_addr(start_flash_sector);
+    if (FlashEEPROM_init_ex(h, start_addr, sectors_amount, flash_data, data_size_byte,
+                            FLASH_EEPROM_WRITE_WIDTH, (uint8_t)CRC_control_flag) == SYN_OK) {
+        h->START_SECTOR = start_flash_sector;
+    }
+}
+
+uint32_t read_data_from_FlashEEPROM(FLASH_EEPROM_h *h)
+{
+    if ((h == NULL) || (h->data == NULL) || (h->data_regs_size == 0U) ||
+        (h->_sector_size == 0U)) {
+        return 2U;
+    }
+
+    bool saw_corrupt = false;
+    eeprom_scan_flash(h, &saw_corrupt);
+
+    if (!h->_has_valid_record) {
+        memset(h->data, 0xFF, h->data_regs_size);
+        return 2U; /* No valid record found */
+    }
+
+    if (syn_port_flash_read(h->_last_valid_addr, h->data, h->data_regs_size) != SYN_OK) {
+        memset(h->data, 0xFF, h->data_regs_size);
+        return 2U;
+    }
+
+    return saw_corrupt ? 1U : 0U;
+}
+
+SYN_Status write_to_FlashEEPROM(FLASH_EEPROM_h *h)
+{
+    if ((h == NULL) || (h->data == NULL) || (h->data_regs_size == 0U) ||
+        (h->_sector_size == 0U)) {
+        return SYN_INVALID_PARAM;
+    }
+
+    if (!h->_scanned) {
+        eeprom_scan_flash(h, NULL);
+    }
+
+    uint32_t slots_per_sec = eeprom_slots_per_sector(h);
+    if (slots_per_sec == 0U) {
+        return SYN_INVALID_PARAM;
+    }
+
+    uint32_t write_addr = h->_res_addr;
+    if ((write_addr < h->_start_addr) || (write_addr > h->_end_addr)) {
+        write_addr = h->_start_addr;
+    }
+
+    uint32_t cur_sec  = (write_addr - h->_start_addr) / h->_sector_size;
+    uint32_t sec_base = eeprom_sector_base(h, cur_sec);
+    uint32_t slot_idx = (write_addr - sec_base) / h->_record_size;
+
+    if (slot_idx >= slots_per_sec) {
+        cur_sec    = (cur_sec + 1U) % h->SECTORS_AMOUNT;
+        sec_base   = eeprom_sector_base(h, cur_sec);
+        slot_idx   = 0U;
+        write_addr = sec_base;
+    }
+
+    /* Guarantee target slot (or full sector when starting at slot 0) is erased */
+    if ((slot_idx == 0U) && !eeprom_range_is_blank(sec_base, h->_sector_size)) {
+        SYN_Status er = syn_port_flash_erase(sec_base);
+        if (er != SYN_OK) {
+            return er;
+        }
+    } else if (!eeprom_range_is_blank(write_addr, h->_record_size)) {
+        /* Advance across any pre-programmed slot; erase next sector if this sector is full */
+        bool found_slot = false;
+        for (uint32_t k = slot_idx + 1U; k < slots_per_sec; k++) {
+            uint32_t cand = sec_base + (k * h->_record_size);
+            if (eeprom_range_is_blank(cand, h->_record_size)) {
+                write_addr = cand;
+                slot_idx   = k;
+                found_slot = true;
+                break;
+            }
+        }
+        if (!found_slot) {
+            cur_sec    = (cur_sec + 1U) % h->SECTORS_AMOUNT;
+            sec_base   = eeprom_sector_base(h, cur_sec);
+            slot_idx   = 0U;
+            write_addr = sec_base;
+            if (!eeprom_range_is_blank(sec_base, h->_sector_size)) {
+                SYN_Status er = syn_port_flash_erase(sec_base);
+                if (er != SYN_OK) {
+                    return er;
+                }
+            }
+        }
+    }
+
+    /* Program user payload in write_width-aligned units (last partial unit padded with 0xFF) */
+    const uint8_t *src = (const uint8_t *)h->data;
+    uint32_t w         = h->_write_width;
+    uint32_t full_len  = (h->data_regs_size / w) * w;
+    uint32_t rem_len   = h->data_regs_size - full_len;
+
+    if (full_len > 0U) {
+        SYN_Status st = syn_port_flash_write(write_addr, src, full_len);
+        if (st != SYN_OK) {
+            return st;
+        }
+    }
+    if (rem_len > 0U) {
+        uint8_t pad_unit[8];
+        memset(pad_unit, 0xFF, sizeof(pad_unit));
+        memcpy(pad_unit, &src[full_len], rem_len);
+        SYN_Status st = syn_port_flash_write(write_addr + full_len, pad_unit, w);
+        if (st != SYN_OK) {
+            return st;
+        }
+    }
+
+    /* Program 16-byte trailer LAST so magic commits the record atomically */
+    uint32_t next_seq = h->_last_seq + 1U;
+    if (next_seq == 0U) {
+        next_seq = 1U;
+    }
+
+    FlashEepromTrailer tr;
+    tr.seq     = next_seq;
+    tr.crc32   = eeprom_crc32_mem(src, h->data_regs_size);
+    tr.inv_crc = ~tr.crc32;
+    tr.magic   = FLASH_EEPROM_TRAILER_MAGIC;
+
+    SYN_Status tr_st = syn_port_flash_write(write_addr + h->_payload_aligned_size, &tr, sizeof(tr));
+    if (tr_st != SYN_OK) {
+        return tr_st;
+    }
+
+    h->_last_seq         = next_seq;
+    h->_last_valid_addr  = write_addr;
+    h->_has_valid_record = true;
+
+    if ((slot_idx + 1U) < slots_per_sec) {
+        h->_res_addr = sec_base + ((slot_idx + 1U) * h->_record_size);
+    } else {
+        uint32_t next_sec = (cur_sec + 1U) % h->SECTORS_AMOUNT;
+        h->_res_addr      = eeprom_sector_base(h, next_sec);
+    }
+
+    /* Pre-erase old wraparound sector once data is safely committed in the newer sector */
+    if ((h->SECTORS_AMOUNT > 1U) && (slot_idx == 2U)) {
+        uint32_t prev_sec      = (cur_sec + h->SECTORS_AMOUNT - 1U) % h->SECTORS_AMOUNT;
+        uint32_t prev_sec_base = eeprom_sector_base(h, prev_sec);
+        if (!eeprom_range_is_blank(prev_sec_base, h->_sector_size)) {
+            (void)syn_port_flash_erase(prev_sec_base);
+        }
+    }
+
+    return SYN_OK;
+}
+
+SYN_Status write_to_FlashEEPROM_if_new_data(FLASH_EEPROM_h *h)
+{
+    if ((h == NULL) || (h->data == NULL) || (h->data_regs_size == 0U) ||
+        (h->_sector_size == 0U)) {
+        return SYN_INVALID_PARAM;
+    }
+
+    if (!h->_scanned) {
+        eeprom_scan_flash(h, NULL);
+    }
+
+    if (!h->_has_valid_record) {
+        return write_to_FlashEEPROM(h);
+    }
+
+    const uint8_t *ram_bytes = (const uint8_t *)h->data;
+    uint8_t flash_buf[FLASH_EEPROM_CHUNK_SIZE];
+    uint32_t rem = h->data_regs_size;
+    uint32_t off = 0U;
+    bool differs = false;
+
+    while (rem > 0U) {
+        uint32_t chunk = (rem > sizeof(flash_buf)) ? (uint32_t)sizeof(flash_buf) : rem;
+        if (syn_port_flash_read(h->_last_valid_addr + off, flash_buf, chunk) != SYN_OK) {
+            differs = true;
+            break;
+        }
+        if (memcmp(&ram_bytes[off], flash_buf, chunk) != 0) {
+            differs = true;
+            break;
+        }
+        off += chunk;
+        rem -= chunk;
+    }
+
+    if (differs) {
+        return write_to_FlashEEPROM(h);
+    }
+    return SYN_OK;
+}

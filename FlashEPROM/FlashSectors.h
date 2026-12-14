@@ -1,19 +1,23 @@
 #ifndef __FLASH_SECTORS_H
 #define __FLASH_SECTORS_H
 
+#include <stdint.h>
+
+#if !defined(FLASH_EEPROM_HOST_TEST)
 #include "main.h"
+#endif
 
 // Structure for storing information about flash memory sectors
 typedef struct {
     uint32_t start_addr;    // Sector start address
-    uint32_t end_addr;      // Sector end address
+    uint32_t end_addr;      // Sector end address (inclusive)
     uint32_t size_kb;       // Sector size in Kb
 } FlashSectorInfo;
 
 // ==================== STM32U385xx series ====================
-#if defined(STM32U385xx) 
+#if defined(STM32U385xx)
 
-FlashSectorInfo sector_info[] = {
+static const FlashSectorInfo sector_info[] = {
     // each Sector  4 KBytes 
 	// Bank 1 (512 KBytes 128Pages)
 	{0x08000000, 0x08000FFF, 4},// Sector 0    4 KBytes
@@ -145,6 +149,8 @@ FlashSectorInfo sector_info[] = {
 	{0x0807E000, 0x0807EFFF, 4},// Sector 126  4 KBytes
 	{0x0807F000, 0x0807FFFF, 4} // Sector 127  4 KBytes
 };
+
+#define FLASH_SECTOR_COUNT ((uint32_t)(sizeof(sector_info) / sizeof(sector_info[0])))
 
 #endif
 
