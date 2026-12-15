@@ -42,6 +42,30 @@
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
+void print_flash_status(const FLASH_EEPROM_h *store)
+{
+    if (store == NULL || !store->_scanned) {
+        printf("Store not initialized\r\n");
+        return;
+    }
+	
+	//printf("START_SECTOR          = %d\r\n",store->START_SECTOR);
+	//printf("SECTORS_AMOUNT        = %d\r\n",store->SECTORS_AMOUNT);
+	//printf("CRC_control_flag      = %d\r\n",store->CRC_control_flag);
+	printf("\r\n_last_seq	      = %d\r\n",store->_last_seq);
+	printf("_start_addr           = 0x%08x\r\n",store->_start_addr);
+	printf("_start_addr_2nd_page  = 0x%08x\r\n",store->_start_addr_2nd_page);
+	printf("data_regs_size        = %d\r\n",store->data_regs_size);
+	printf("_end_addr             = 0x%08x\r\n",store->_end_addr);
+	printf("_last_valid_add       = 0x%08x\r\n",store->_last_valid_addr);
+	printf("_res_addr             = 0x%08x\r\n",store->_res_addr);
+	printf("_write_width          = %d\r\n",store->_write_width);
+	printf("_payload_aligned_size = %d\r\n",store->_payload_aligned_size);
+	printf("_record_size          = %d\r\n",store->_record_size);
+	printf("_sector_size          = %d\r\n",store->_sector_size);
+
+    printf("----------------------------------------------\r\n\r\n");
+}
 
 /* USER CODE END PM */
 
@@ -125,6 +149,10 @@ int main(void)
     printf("EEPROM.val_2 = %d\r\n",EEPROM.val_2);
     printf("EEPROM.val_3 = %lu\r\n",(unsigned long)EEPROM.val_3);
     printf("EEPROM.val_4 = %f\r\n",EEPROM.val_4);
+
+	printf("\r\nRead Power on STM32U385 FlashEEPROM Data!\r\n");
+    print_flash_status(&flash_h);
+
   }
   else
   {
@@ -143,7 +171,7 @@ int main(void)
   while (1)
   {
 		
-	if (i % 10 == 0)
+	if (i % 1 == 0)
 	{
 		// Change data every 10 cycle (about 2 sec)
 		EEPROM.val_1 += 1;
@@ -154,12 +182,17 @@ int main(void)
 
 	write_to_FlashEEPROM_if_new_data(&flash_h);		// write if any data has changed
 	// write_to_FlashEEPROM(&flash_h); 				// Forced writing of data without checking for new values ​​(if required for some reason)*
-	HAL_Delay(60);
+	HAL_Delay(1000);
 	i++;
 	printf("EEPROM.val_1 = %d\r\n",EEPROM.val_1);
 	printf("EEPROM.val_2 = %d\r\n",EEPROM.val_2);
 	printf("EEPROM.val_3 = %d\r\n",EEPROM.val_3);
 	printf("EEPROM.val_4 = %f\r\n",EEPROM.val_4);
+	
+	printf("\r\nAfter every 1000ms write data to FlashEEPROM\r\n");
+	
+	print_flash_status(&flash_h);
+	
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
